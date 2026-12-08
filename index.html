@@ -39,14 +39,28 @@
           <button type="button" id="resume-btn" class="btn btn-secondary" hidden>続きから再開</button>
         </div>
         <p id="resume-info" class="resume-info" hidden></p>
+
+        <!-- 番号ごとの写真（この端末のブラウザ内だけに保存） -->
+        <details class="photo-settings">
+          <summary id="photo-summary">📷 写真の設定</summary>
+          <div class="photo-settings-body">
+            <p class="photo-help">
+              ファイル名の先頭の数字で番号と紐付けます（例：<code>12.jpg</code> → 12番）。<br>
+              写真はこの端末のブラウザ内だけに保存され、インターネットには送信されません。
+            </p>
+            <label class="btn btn-secondary btn-file">
+              写真を選ぶ
+              <input id="photo-input" type="file" accept="image/*" multiple hidden>
+            </label>
+            <p id="photo-status" class="photo-status" role="status"></p>
+            <button type="button" id="photo-clear-btn" class="btn-small" hidden>写真をすべて削除</button>
+          </div>
+        </details>
       </form>
     </section>
 
     <!-- ゲーム画面 -->
     <section id="game-view" class="view game" hidden>
-      <!-- 背景に散りばめるキャラクター（app.js で配置） -->
-      <div id="bg-charas" class="bg-charas" aria-hidden="true"></div>
-
       <header class="game-header">
         <button type="button" id="back-btn" class="btn-small">← トップへ</button>
         <p class="game-title">こうきくんプレゼンツ ビンゴ大会！</p>
@@ -54,9 +68,24 @@
       </header>
 
       <div class="game-body">
-        <div class="roulette-area">
-          <div id="roulette" class="roulette">
-            <span id="roulette-number" class="roulette-number">?</span>
+        <div id="roulette-area" class="roulette-area">
+          <div class="roulette-row">
+            <div id="roulette" class="roulette">
+              <span id="roulette-number" class="roulette-number">?</span>
+            </div>
+
+            <!-- 写真の枠（写真を1枚以上読み込んだときだけ表示） -->
+            <div id="photo-slot" class="photo-slot" hidden>
+              <button type="button" id="photo-card" class="photo-card" aria-label="写真を拡大する" hidden>
+                <img id="photo-img" alt="">
+                <span class="zoom-hint">タップで拡大</span>
+              </button>
+              <p id="photo-placeholder" class="photo-placeholder">写真はここに出ます</p>
+              <!-- 回転中の写真（枠の形は固定し、写真は枠いっぱいに切り抜く） -->
+              <div id="photo-spin" class="photo-spin" aria-hidden="true" hidden>
+                <img id="photo-spin-img" alt="">
+              </div>
+            </div>
           </div>
           <p id="remaining" class="remaining"></p>
           <button type="button" id="spin-btn" class="btn btn-spin">スタート</button>
@@ -69,6 +98,12 @@
         </div>
       </div>
     </section>
+
+    <!-- 写真の拡大表示 -->
+    <div id="photo-overlay" class="photo-overlay" role="dialog" aria-label="写真の拡大表示" hidden>
+      <img id="photo-overlay-img" alt="">
+      <p class="photo-overlay-hint">タップで閉じる</p>
+    </div>
   </main>
 
   <script src="app.js"></script>

@@ -8,17 +8,11 @@ const DEFAULT_RANGE = { min: 1, max: 75 };
 const SPIN_INTERVAL_MS = 60;       // 回転中に数字を切り替える間隔
 const DECEL_STEPS = 12;            // 減速しながら止まるまでの切り替え回数
 const DECEL_EXTRA_MS = 260;        // 減速の最後の1コマで追加される待ち時間
-const CHARA_IMAGES = [             // ゲーム画面の背景に散りばめる画像
-  'images/chara-1.png',
-  'images/chara-2.png',
-  'images/chara-3.png',
-  'images/chara-4.png',
-  'images/chara-5.png',
-  'images/chara-6.png',
-  'images/chara-7.png',
-  'images/chara-8.png',
-];
-const CHARA_CELL_RATIO = 0.14;     // 背景の格子1マスの大きさ（画面の短い辺に対する割合）
+const PHOTO_DB_NAME = 'bingo-photos';
+const PHOTO_STORE = 'photos';      // キー：番号、値：写真の Blob
+const PHOTO_MAX_EDGE = 1600;       // 保存時に縮小する写真の長辺の最大ピクセル数
+const PHOTO_THUMB_EDGE = 400;      // 回転中に表示する小さい写真の長辺の最大ピクセル数
+const PHOTO_SPIN_INTERVAL_MS = 300; // 回転中に写真を切り替える間隔（点滅を抑えるため数字よりゆっくり）
 
 /* ===== 状態 =====
  * game: 進行中のゲーム { min, max, drawn: 出た順の番号 } または null
@@ -28,6 +22,12 @@ let state = loadState();
 let phase = 'idle';                // 'idle' | 'spinning' | 'stopping'
 let spinTimer = null;
 let decelTimer = null;
+let photoNumbers = new Set();      // 写真が登録されている番号
+let photoUnavailable = false;      // この端末で写真を保存できない（IndexedDB が使えない）
+let photoURL = null;               // 表示中の写真の Object URL
+let photoToken = 0;                // 写真の読み込み待ちの間に表示が切り替わったかの判定用
+const thumbURLs = new Map();       // 番号 → 回転中に表示する小さい写真の Object URL
+let spinPhotoTimer = null;
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -48,7 +48,19 @@ const el = {
   history: $('history'),
   historyEmpty: $('history-empty'),
   drawnCount: $('drawn-count'),
-  bgCharas: $('bg-charas'),
+  photoSummary: $('photo-summary'),
+  photoInput: $('photo-input'),
+  photoStatus: $('photo-status'),
+  photoClearBtn: $('photo-clear-btn'),
+  rouletteArea: $('roulette-area'),
+  photoSlot: $('photo-slot'),
+  photoCard: $('photo-card'),
+  photoImg: $('photo-img'),
+  photoPlaceholder: $('photo-placeholder'),
+  photoOverlay: $('photo-overlay'),
+  photoOverlayImg: $('photo-overlay-img'),
+  photoSpin: $('photo-spin'),
+  photoSpinImg: $('photo-spin-img'),
 };
 
 /* ===== 保存・読み込み ===== */
@@ -101,6 +113,75 @@ function remainingNumbers() {
     if (!used.has(n)) list.push(n);
   }
   return list;
+}
+
+/* ===== 写真の保存（IndexedDB。この端末のブラウザ内だけに保存し、送信はしない） ===== */
+let photoDBPromise = null;
+
+function openPhotoDB() {
+  photoDBPromise ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open(PHOTO_DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(PHOTO_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return photoDBPromise;
+}
+
+// 1回分の読み書きを実行し、完了したら結果を返す
+async function photoRequest(mode, makeRequest) {
+  const db = await openPhotoDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PHOTO_STORE, mode);
+    const req = makeRequest(tx.objectStore(PHOTO_STORE));
+    tx.oncomplete = () => resolve(req.result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+async function loadPhotoIndex() {
+  const keys = await photoRequest('readonly', (store) => store.getAllKeys());
+  photoNumbers = new Set(keys);
+}
+
+const getPhoto = (n) => photoRequest('readonly', (store) => store.get(n));
+const putPhoto = (n, blob) => photoRequest('readwrite', (store) => store.put(blob, n));
+const clearPhotos = () => photoRequest('readwrite', (store) => store.clear());
+
+// ファイル名の先頭の数字を番号として読み取る（例：「12.jpg」「012_tanaka.png」→ 12）。対象外なら null
+function numberFromFileName(name) {
+  const half = name.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const m = half.match(/^(\d+)/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n >= NUM_MIN && n <= NUM_MAX ? n : null;
+}
+
+// 写真を長辺 maxEdge 以下の JPEG に縮小する（保存容量の節約と、回転中に使う小さい写真の作成に使う）
+async function shrinkPhoto(file, maxEdge = PHOTO_MAX_EDGE) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = () => reject(new Error('画像を開けませんでした'));
+      img.src = url;
+    });
+    const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';                 // 透過 PNG の透明部分を白にする
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('変換に失敗しました'))), 'image/jpeg', 0.85);
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 /* ===== 効果音（Web Audio API で合成） ===== */
@@ -213,7 +294,70 @@ function renderTop() {
   if (g) {
     el.resumeInfo.textContent = `前回のゲーム：${g.min}〜${g.max}（${g.drawn.length}個 出ています）`;
   }
+  renderPhotoSettings();
 }
+
+function renderPhotoSettings(message = '') {
+  if (photoUnavailable) {
+    el.photoSummary.textContent = '📷 写真の設定（この端末では使えません）';
+    el.photoStatus.textContent = 'このブラウザでは写真を保存できません。プライベートモードの場合は通常モードで開いてください。';
+    el.photoInput.disabled = true;
+    el.photoClearBtn.hidden = true;
+    return;
+  }
+  const count = photoNumbers.size;
+  el.photoSummary.textContent = count ? `📷 写真の設定（${count}枚 読み込み済み）` : '📷 写真の設定（未設定）';
+  const list = count
+    ? `登録済みの番号：${[...photoNumbers].sort((a, b) => a - b).join('、')}`
+    : 'まだ写真はありません';
+  el.photoStatus.textContent = message ? `${message}\n${list}` : list;
+  el.photoClearBtn.hidden = count === 0;
+}
+
+el.photoInput.addEventListener('change', async () => {
+  const files = [...el.photoInput.files];
+  el.photoInput.value = '';                    // 同じファイルを選び直しても反応するように
+  if (files.length === 0) return;
+
+  el.photoInput.disabled = true;
+  let saved = 0;
+  const skipped = [];
+  for (const [i, file] of files.entries()) {
+    el.photoStatus.textContent = `読み込み中…（${i + 1} / ${files.length}）`;
+    const n = numberFromFileName(file.name);
+    if (n === null) {
+      skipped.push(file.name);
+      continue;
+    }
+    try {
+      await putPhoto(n, await shrinkPhoto(file));
+      photoNumbers.add(n);
+      saved++;
+    } catch {
+      skipped.push(file.name);
+    }
+  }
+  el.photoInput.disabled = false;
+
+  let message = `${saved}枚を読み込みました。`;
+  if (skipped.length) {
+    message += `\n読み込めなかったファイル（ファイル名の先頭が${NUM_MIN}〜${NUM_MAX}の数字でない、または画像を開けない）：${skipped.join('、')}`;
+  }
+  clearThumbs();                               // 写真が変わったので、回転用の小さい写真は作り直す
+  renderPhotoSettings(message);
+});
+
+el.photoClearBtn.addEventListener('click', async () => {
+  if (!confirm('読み込んだ写真をすべて削除します。よろしいですか？')) return;
+  try {
+    await clearPhotos();
+    photoNumbers.clear();
+    clearThumbs();
+    renderPhotoSettings('写真をすべて削除しました。');
+  } catch {
+    renderPhotoSettings('写真を削除できませんでした。');
+  }
+});
 
 el.form.addEventListener('submit', (e) => {
   e.preventDefault();
@@ -267,38 +411,142 @@ function updateHistoryMeta() {
   el.historyEmpty.hidden = count > 0;
 }
 
-// 背景にキャラクターをランダムに散りばめる。
-// 画面を格子に分けて各マスに1体ずつ置くことで、偏らずに全体へ散らばるようにする
-function scatterCharas() {
-  const { innerWidth: w, innerHeight: h } = window;
-  const cell = Math.min(w, h) * CHARA_CELL_RATIO;
-  const cols = Math.max(1, Math.round(w / cell));
-  const rows = Math.max(1, Math.round(h / cell));
-  const order = [...CHARA_IMAGES].sort(() => Math.random() - 0.5);
-  const rand = (min, max) => min + Math.random() * (max - min);
-
-  const imgs = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const img = document.createElement('img');
-      img.className = 'bg-chara';
-      img.src = order[imgs.length % order.length];
-      img.alt = '';
-      img.style.left = `${((c + rand(0.2, 0.8)) / cols) * 100}%`;
-      img.style.top = `${((r + rand(0.2, 0.8)) / rows) * 100}%`;
-      img.style.width = `${rand(8, 11)}vmin`;
-      img.style.rotate = `${rand(-20, 20)}deg`;
-      imgs.push(img);
-    }
-  }
-  el.bgCharas.replaceChildren(...imgs);
+/* ----- 写真の表示 ----- */
+// 写真を1枚以上読み込んでいるときだけ、円の横（スマホでは下）に写真の枠を出す
+function renderPhotoSlot() {
+  const usePhotos = photoNumbers.size > 0;
+  el.rouletteArea.classList.toggle('has-photos', usePhotos);
+  el.photoSlot.hidden = !usePhotos;
 }
 
+// 止まったときの写真を片付ける（Object URL もここで解放する）
+function clearPhotoCard() {
+  closePhotoOverlay();
+  el.photoCard.hidden = true;
+  el.photoImg.removeAttribute('src');
+  if (photoURL) {
+    URL.revokeObjectURL(photoURL);
+    photoURL = null;
+  }
+}
+
+// 枠に案内の文字だけを出す
+function showPlaceholder(text) {
+  el.photoSpin.hidden = true;
+  el.photoPlaceholder.textContent = text;
+  el.photoPlaceholder.hidden = false;
+}
+
+function hidePhoto(text = '写真はここに出ます') {
+  photoToken++;
+  clearPhotoCard();
+  showPlaceholder(text);
+}
+
+// 止まった番号の写真を、切り抜かずに全体が見える形で表示する。
+// 読み込みが終わるまでは、回転中の写真（同じ番号）をそのまま見せておく
+async function showPhoto(n) {
+  photoToken++;
+  const token = photoToken;
+  clearPhotoCard();
+  if (!photoNumbers.has(n)) {
+    showPlaceholder('この番号の写真はありません');
+    return;
+  }
+  let blob = null;
+  try {
+    blob = await getPhoto(n);
+  } catch {
+    // 読み込めなかったときは写真なしとして扱う
+  }
+  if (token !== photoToken) return;            // 待っている間に次の回転が始まった
+  if (!blob) {
+    showPlaceholder('この番号の写真はありません');
+    return;
+  }
+  photoURL = URL.createObjectURL(blob);
+  el.photoImg.src = photoURL;
+  el.photoSpin.hidden = true;
+  el.photoPlaceholder.hidden = true;
+  el.photoCard.hidden = false;                 // 表示し直すたびに登場アニメーションが再生される
+}
+
+/* ----- 回転中の写真 ----- */
+// 回転中は大きな写真だと表示が間に合わないため、小さい写真を前もって作っておく
+async function prepareThumbs() {
+  for (const n of photoNumbers) {
+    if (thumbURLs.has(n)) continue;
+    try {
+      const blob = await getPhoto(n);
+      if (!blob) continue;
+      const thumb = await shrinkPhoto(blob, PHOTO_THUMB_EDGE);
+      if (!photoNumbers.has(n) || thumbURLs.has(n)) continue;   // 作っている間に写真が変わった
+      thumbURLs.set(n, URL.createObjectURL(thumb));
+    } catch {
+      // 作れなかった番号は、回転中は空の枠になる
+    }
+  }
+}
+
+function clearThumbs() {
+  thumbURLs.forEach((url) => URL.revokeObjectURL(url));
+  thumbURLs.clear();
+}
+
+// 点滅に敏感な人への配慮：端末で「視差効果を減らす」が有効なら回転中の写真は出さない
+const useSpinPhotos = () =>
+  photoNumbers.size > 0 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// いまルーレットに出ている数字の写真を表示する（写真がなければ枠を空にする）
+function updateSpinPhoto() {
+  const url = thumbURLs.get(Number(el.rouletteNumber.textContent));
+  if (url) {
+    el.photoSpinImg.src = url;
+    el.photoSpinImg.hidden = false;
+  } else {
+    el.photoSpinImg.hidden = true;
+    el.photoSpinImg.removeAttribute('src');
+  }
+}
+
+function startSpinPhotos() {
+  if (!useSpinPhotos()) return;
+  el.photoPlaceholder.hidden = true;
+  el.photoSpin.hidden = false;
+  updateSpinPhoto();
+  spinPhotoTimer = setInterval(updateSpinPhoto, PHOTO_SPIN_INTERVAL_MS);
+}
+
+function stopSpinPhotos() {
+  clearInterval(spinPhotoTimer);
+  spinPhotoTimer = null;
+}
+
+function openPhotoOverlay() {
+  if (!photoURL) return;
+  el.photoOverlayImg.src = photoURL;
+  el.photoOverlay.hidden = false;
+}
+
+function closePhotoOverlay() {
+  el.photoOverlay.hidden = true;
+  el.photoOverlayImg.removeAttribute('src');
+}
+
+el.photoCard.addEventListener('click', openPhotoOverlay);
+el.photoOverlay.addEventListener('click', closePhotoOverlay);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closePhotoOverlay();
+});
+
 function renderGame() {
-  scatterCharas();
   const last = state.game.drawn[state.game.drawn.length - 1];
   el.rouletteNumber.textContent = last ?? '?';
   el.roulette.classList.remove('spinning', 'decided');
+  renderPhotoSlot();
+  if (last === undefined) hidePhoto();
+  else showPhoto(last);
+  prepareThumbs();                             // 待たずに裏で作る（間に合わない番号は空の枠になる）
   renderSoundBtn();
   renderHistory();
   renderStatus();
@@ -318,12 +566,14 @@ function startSpin() {
   const pool = remainingNumbers();
   if (pool.length === 0) return;
   phase = 'spinning';
+  hidePhoto();
   el.roulette.classList.remove('decided');
   el.roulette.classList.add('spinning');
   spinTimer = setInterval(() => {
     showRandomNumber(pool);
     playTick();
   }, SPIN_INTERVAL_MS);
+  startSpinPhotos();
   renderStatus();
 }
 
@@ -366,10 +616,14 @@ function finishDraw(result) {
   updateHistoryMeta();
   renderStatus();
   playChime();
+  stopSpinPhotos();
+  if (!el.photoSpin.hidden) updateSpinPhoto();  // 大きい写真が出るまで、回転中の写真も当選番号にそろえる
+  showPhoto(result);
 }
 
 // 画面を離れるときに回転を中断する（結果は記録しない）
 function cancelSpin() {
+  stopSpinPhotos();
   clearInterval(spinTimer);
   clearTimeout(decelTimer);
   spinTimer = null;
@@ -402,10 +656,17 @@ function route() {
   const wantsGame = location.hash === '#/game' && state.game;
   el.topView.hidden = !!wantsGame;
   el.gameView.hidden = !wantsGame;
-  if (wantsGame) renderGame();
-  else renderTop();
+  if (wantsGame) {
+    renderGame();
+  } else {
+    hidePhoto();                               // ゲーム画面を離れたら写真の Object URL を解放する
+    renderTop();
+  }
   window.scrollTo(0, 0);
 }
 
 window.addEventListener('hashchange', route);
-route();
+// 写真が登録されている番号を読み込んでから、最初の画面を表示する
+loadPhotoIndex()
+  .catch(() => { photoUnavailable = true; })
+  .finally(route);
